@@ -1,0 +1,136 @@
+name: Build APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      create_signing_key:
+        description: "ONE-TIME: create a permanent signing key (needs secret SIGNING_ADMIN_PAT). Does not build."
+        type: boolean
+        default: false
+  push:
+    paths:
+      - '*.zip'
+
+permissions:
+  contents: write
+
+jobs:
+  create-key:
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.create_signing_key }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Generate keystore and store it as encrypted repository secrets
+        env:
+          GH_TOKEN: ${{ secrets.SIGNING_ADMIN_PAT }}
+        run: |
+          set -euo pipefail
+          if [ -z "${GH_TOKEN:-}" ]; then echo "Secret SIGNING_ADMIN_PAT is missing."; exit 1; fi
+          PW="$(openssl rand -hex 24)"
+          echo "::add-mask::$PW"
+          keytool -genkeypair -keystore ks.p12 -storetype PKCS12 -alias blsmonitor \
+            -keyalg RSA -keysize 2048 -validity 10000 \
+            -storepass "$PW" -keypass "$PW" -dname "CN=BLS Monitor Pro, O=Personal"
+          base64 -w0 ks.p12 | gh secret set KEYSTORE_BASE64 --repo "$GITHUB_REPOSITORY"
+          printf '%s' "$PW" | gh secret set KEYSTORE_PASSWORD --repo "$GITHUB_REPOSITORY"
+          printf '%s' "$PW" | gh secret set KEY_PASSWORD --repo "$GITHUB_REPOSITORY"
+          printf '%s' "blsmonitor" | gh secret set KEY_ALIAS --repo "$GITHUB_REPOSITORY"
+          rm -f ks.p12
+          echo "Signing secrets created. Now delete SIGNING_ADMIN_PAT and revoke the token."
+
+  build:
+    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.create_signing_key) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      HAS_KEY: ${{ secrets.KEYSTORE_BASE64 != '' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Unpack project ZIP
+        run: |
+          set -e
+          ZIP="$(ls -1 *.zip | head -n 1)"
+          [ -n "$ZIP" ] || { echo "No .zip file in repository root"; exit 1; }
+          rm -rf proj && mkdir proj && unzip -q "$ZIP" -d proj
+          DIR="$(find proj -maxdepth 3 -name settings.gradle.kts -printf '%h\n' | head -n 1)"
+          [ -n "$DIR" ] || { echo "settings.gradle.kts not found inside the ZIP"; exit 1; }
+          echo "PROJECT_DIR=$GITHUB_WORKSPACE/$DIR" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: android-actions/setup-android@v3
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.11.1'
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Mock-page tests (JavaScript probe)
+        id: js_tests
+        continue-on-error: true
+        run: |
+          cd "$PROJECT_DIR/tests"
+          npm install --no-audit --no-fund jsdom@24
+          node probe.test.js
+
+      - name: Kotlin unit tests
+        id: kt_tests
+        continue-on-error: true
+        run: |
+          cd "$PROJECT_DIR"
+          gradle --no-daemon testDebugUnitTest
+
+      - name: Decode signing key (only if configured)
+        if: ${{ env.HAS_KEY == 'true' }}
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+        run: |
+          echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.p12"
+          echo "KEYSTORE_PATH=$RUNNER_TEMP/release.p12" >> "$GITHUB_ENV"
+
+      - name: Build APK
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          cd "$PROJECT_DIR"
+          gradle --no-daemon assembleRelease
+
+      - name: Collect APK
+        run: |
+          APK="$(find "$PROJECT_DIR/app/build/outputs/apk/release" -name '*.apk' | head -n 1)"
+          [ -n "$APK" ] || { echo "APK not found"; exit 1; }
+          mkdir -p dist
+          cp "$APK" dist/BLS-Monitor-Pro.apk
+          AS="$(ls -d "$ANDROID_HOME"/build-tools/*/apksigner 2>/dev/null | tail -n 1 || true)"
+          if [ -n "$AS" ]; then "$AS" verify dist/BLS-Monitor-Pro.apk && echo "apksigner: signature OK"; fi
+
+      - name: Test summary
+        if: always()
+        run: |
+          {
+            echo "## BLS Monitor Pro build ${{ github.run_number }}"
+            echo "- Mock-page JS tests: **${{ steps.js_tests.outcome }}**"
+            echo "- Kotlin unit tests: **${{ steps.kt_tests.outcome }}**"
+            echo "- Permanent signing key used: **${{ env.HAS_KEY }}**"
+            echo "- On-device testing: **NOT DONE** (you must test on your OPPO A60)"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: BLS-Monitor-Pro-apk
+          path: dist/BLS-Monitor-Pro.apk
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: BLS Monitor Pro build ${{ github.run_number }}
+          files: dist/BLS-Monitor-Pro.apk
+          body: "Untested on a real device until you test it. See the run summary for test results."
